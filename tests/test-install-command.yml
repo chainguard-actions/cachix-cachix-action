@@ -1,0 +1,44 @@
+name: Test installCommand
+on:
+  workflow_dispatch:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Prepare install source and PATH dir
+        run: |
+          mkdir -p /tmp/cachix-src /tmp/cachix-installed
+          rm -f /tmp/cachix-calls.log /tmp/cachix-installed/cachix
+          cat > /tmp/cachix-src/cachix <<'EOF'
+          #!/bin/sh
+          echo "$*" >> /tmp/cachix-calls.log
+          case "$1" in
+            --version) echo "cachix 1.7.0" ;;
+          esac
+          exit 0
+          EOF
+          chmod +x /tmp/cachix-src/cachix
+          echo "/tmp/cachix-installed" >> "$GITHUB_PATH"
+      - id: action
+        uses: .
+        with:
+          name: mycache
+          installCommand: "cp /tmp/cachix-src/cachix /tmp/cachix-installed/cachix && echo installed > /tmp/install-marker"
+      - name: Assert installCommand ran and installed binary was used
+        run: |
+          if [ ! -f /tmp/install-marker ]; then
+            echo "FAIL: installCommand did not run"
+            exit 1
+          fi
+          if [ ! -x /tmp/cachix-installed/cachix ]; then
+            echo "FAIL: cachix not installed"
+            exit 1
+          fi
+          echo "--- calls ---"
+          cat /tmp/cachix-calls.log
+          if ! grep -qx "use mycache" /tmp/cachix-calls.log; then
+            echo "FAIL: installed cachix was not used for 'use mycache'"
+            exit 1
+          fi
+          echo "PASS"

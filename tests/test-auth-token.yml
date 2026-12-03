@@ -1,0 +1,47 @@
+name: Test authToken and signingKey with skipPush
+on:
+  workflow_dispatch:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Create fake cachix binary
+        run: |
+          mkdir -p /tmp/fake-cachix
+          rm -f /tmp/cachix-calls.log
+          cat > /tmp/fake-cachix/cachix <<'EOF'
+          #!/bin/sh
+          echo "$*" >> /tmp/cachix-calls.log
+          case "$1" in
+            --version) echo "cachix 1.7.0" ;;
+          esac
+          exit 0
+          EOF
+          chmod +x /tmp/fake-cachix/cachix
+      - id: action
+        uses: .
+        with:
+          name: mycache
+          authToken: test-auth-token-123
+          signingKey: test-signing-key-456
+          skipPush: "true"
+          cachixBin: /tmp/fake-cachix/cachix
+      - name: Assert authtoken called and signing key exported
+        run: |
+          echo "--- calls ---"
+          cat /tmp/cachix-calls.log
+          if ! grep -qx "authtoken test-auth-token-123" /tmp/cachix-calls.log; then
+            echo "FAIL: expected 'cachix authtoken test-auth-token-123'"
+            exit 1
+          fi
+          if ! grep -qx "use mycache" /tmp/cachix-calls.log; then
+            echo "FAIL: expected 'cachix use mycache'"
+            exit 1
+          fi
+          echo "CACHIX_SIGNING_KEY length: ${#CACHIX_SIGNING_KEY}"
+          if [ "$CACHIX_SIGNING_KEY" != "test-signing-key-456" ]; then
+            echo "FAIL: CACHIX_SIGNING_KEY not exported correctly"
+            exit 1
+          fi
+          echo "PASS"

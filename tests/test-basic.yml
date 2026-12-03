@@ -1,0 +1,43 @@
+name: Test basic usage with a custom cachixBin
+on:
+  workflow_dispatch:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Create fake cachix binary
+        run: |
+          mkdir -p /tmp/fake-cachix
+          rm -f /tmp/cachix-calls.log
+          cat > /tmp/fake-cachix/cachix <<'EOF'
+          #!/bin/sh
+          echo "$*" >> /tmp/cachix-calls.log
+          case "$1" in
+            --version) echo "cachix 1.7.0" ;;
+          esac
+          exit 0
+          EOF
+          chmod +x /tmp/fake-cachix/cachix
+      - id: action
+        uses: .
+        with:
+          name: mycache
+          cachixBin: /tmp/fake-cachix/cachix
+      - name: Assert cachix was invoked to add the substituter
+        run: |
+          echo "--- calls ---"
+          cat /tmp/cachix-calls.log || { echo "FAIL: no calls logged"; exit 1; }
+          if ! grep -qx -- "--version" /tmp/cachix-calls.log; then
+            echo "FAIL: expected 'cachix --version' call"
+            exit 1
+          fi
+          if ! grep -qx "use mycache" /tmp/cachix-calls.log; then
+            echo "FAIL: expected 'cachix use mycache' call"
+            exit 1
+          fi
+          if grep -q "^authtoken" /tmp/cachix-calls.log; then
+            echo "FAIL: authtoken should not be called without authToken"
+            exit 1
+          fi
+          echo "PASS"

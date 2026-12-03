@@ -1,0 +1,41 @@
+name: Test custom host
+on:
+  workflow_dispatch:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Create fake cachix binary
+        run: |
+          mkdir -p /tmp/fake-cachix
+          rm -f /tmp/cachix-calls.log
+          cat > /tmp/fake-cachix/cachix <<'EOF'
+          #!/bin/sh
+          echo "$*" >> /tmp/cachix-calls.log
+          case "$1" in
+            --version) echo "cachix 1.7.0" ;;
+          esac
+          exit 0
+          EOF
+          chmod +x /tmp/fake-cachix/cachix
+      - id: action
+        uses: .
+        with:
+          name: mycache
+          extraPullNames: other
+          host: https://cache.example.com//
+          cachixBin: /tmp/fake-cachix/cachix
+      - name: Assert --host passed with trailing slashes stripped
+        run: |
+          echo "--- calls ---"
+          cat /tmp/cachix-calls.log
+          if ! grep -qx -- "--host https://cache.example.com use mycache" /tmp/cachix-calls.log; then
+            echo "FAIL: expected '--host https://cache.example.com use mycache'"
+            exit 1
+          fi
+          if ! grep -qx -- "--host https://cache.example.com use other" /tmp/cachix-calls.log; then
+            echo "FAIL: expected '--host https://cache.example.com use other'"
+            exit 1
+          fi
+          echo "PASS"

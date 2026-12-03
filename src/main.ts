@@ -1,0 +1,525 @@
+import * as core from "@actions/core";
+import * as exec from "@actions/exec";
+import { spawn } from "node:child_process";
+import * as fs from "node:fs/promises";
+import { openSync } from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import which from "which";
+import semver from "semver";
+
+import {
+  type CachixSource,
+  type Config,
+  type PushIntent,
+  parseConfig,
+} from "./config";
+import {
+  type CachixCli,
+  type NoPushReason,
+  POST_STATE_KEY,
+  type PostState,
+  type PushState,
+  daemonLogPath,
+  pidFilePath,
+  serverArgs,
+} from "./state";
+import { assertNever } from "./util";
+
+/** How we push, once we know what this machine supports. */
+type PushPlan =
+  | { kind: "none"; reason: NoPushReason }
+  // Push a list of paths and their closures.
+  | { kind: "paths"; paths: string[] }
+  // Scan the store before and after the build, and push the difference.
+  // Works anywhere, but only pushes at the end of the job, and is not safe on
+  // multi-user machines, because it may push paths built by other users.
+  | { kind: "storeScan"; pushFilter: string | undefined }
+  // Push each path as it is built, through a Nix post-build hook and the Cachix Daemon.
+  // Needs Cachix 1.7.0 or newer, and a user that is allowed to set post-build-hook.
+  | { kind: "daemon"; pushFilter: string | undefined };
+
+async function setup(config: Config): Promise<PostState> {
+  const cli: CachixCli = {
+    bin: await resolveCachixBin(config.cachixSource),
+    host: config.host,
+  };
+
+  // Running --version also checks that the binary exists and is executable.
+  const cachixVersion = await core.group("Cachix: checking version", () =>
+    readCachixVersion(cli.bin),
+  );
+  core.info(`Using Cachix ${cachixVersion ?? "(unknown version)"}.`);
+  if (config.host.kind === "url") {
+    core.info(`Connecting to the Cachix server at ${config.host.url}.`);
+  }
+
+  // For managed signing keys and private caches.
+  if (config.authToken !== undefined) {
+    await exec.exec(cli.bin, ["authtoken", config.authToken]);
+  }
+
+  if (config.signingKey !== undefined) {
+    core.exportVariable("CACHIX_SIGNING_KEY", config.signingKey);
+  }
+
+  if (config.addSubstituter) {
+    await core.group(`Cachix: using cache ${config.cacheName}`, () =>
+      exec.exec(cli.bin, serverArgs(cli, ["use", config.cacheName])),
+    );
+  } else {
+    core.info(
+      "Not adding the Cachix cache to substituters, because skipAddingSubstituter is set.",
+    );
+  }
+
+  if (config.extraPullCaches.length > 0) {
+    await core.group(
+      `Cachix: using extra caches ${config.extraPullCaches.join(", ")}`,
+      async () => {
+        for (const cache of config.extraPullCaches) {
+          await exec.exec(cli.bin, serverArgs(cli, ["use", cache]));
+        }
+      },
+    );
+  }
+
+  const plan = await planPush(config.push, cachixVersion);
+  const push = await startPush(plan, cli, config);
+
+  return {
+    cacheName: config.cacheName,
+    cli,
+    cachixArgs: config.cachixArgs,
+    push,
+  };
+}
+
+async function resolveCachixBin(source: CachixSource): Promise<string> {
+  switch (source.kind) {
+    case "bin":
+      core.info(`Using the Cachix CLI at ${source.path}, set by cachixBin.`);
+      return source.path;
+
+    case "installCommand":
+      core.info("Installing the Cachix CLI with installCommand.");
+      return installCachix(source.command);
+
+    case "installVersion":
+      core.info(`Installing Cachix ${source.version}, ${source.reason}.`);
+      return installCachix(
+        nixEnvInstallCommand(source.version, source.installHost),
+      );
+
+    case "auto": {
+      const cachixOnPath = which.sync("cachix", { nothrow: true });
+      if (cachixOnPath !== null) {
+        core.info(
+          `Using the Cachix CLI found on PATH at ${cachixOnPath}. Skipping the installation.`,
+        );
+        return cachixOnPath;
+      }
+      const { version, reason } = await defaultCachixVersionForPlatform();
+      return resolveCachixBin({
+        kind: "installVersion",
+        version,
+        reason,
+        installHost: source.installHost,
+      });
+    }
+
+    default:
+      return assertNever(source);
+  }
+}
+
+async function installCachix(installCommand: string): Promise<string> {
+  const cachixBin = await core.group("Cachix: installing", async () => {
+    await exec.exec("bash", ["-c", installCommand]);
+    return which.sync("cachix");
+  });
+  core.info(`Installed the Cachix CLI at ${cachixBin}.`);
+  return cachixBin;
+}
+
+function nixEnvInstallCommand(version: string, installHost: string): string {
+  const installUrl =
+    version === "latest"
+      ? `${installHost}/api/v1/install`
+      : `${installHost}/api/v1/install/${version}`;
+  return `nix-env --quiet -j8 -iA cachix -f ${installUrl}`;
+}
+
+const lastIntelMacCachixVersion = "1.11.1";
+
+async function defaultCachixVersionForPlatform(): Promise<{
+  version: string;
+  reason: string;
+}> {
+  const isIntelMac = process.platform === "darwin" && process.arch === "x64";
+  if (isIntelMac) {
+    return {
+      version: lastIntelMacCachixVersion,
+      reason:
+        "the last release with a prebuilt binary for Intel macOS. Set cachixVersion to choose a different version",
+    };
+  }
+
+  const versionFile = path.join(__dirname, "..", "cachix-version.json");
+  const { version } = JSON.parse(await fs.readFile(versionFile, "utf8")) as {
+    version: string;
+  };
+  return { version, reason: "the default version pinned by this release" };
+}
+
+async function readCachixVersion(
+  cachixBin: string,
+): Promise<semver.SemVer | null> {
+  const output = await execToVariable(cachixBin, ["--version"]);
+  return semver.coerce(output.split(" ")[1]);
+}
+
+async function planPush(
+  intent: PushIntent,
+  cachixVersion: semver.SemVer | null,
+): Promise<PushPlan> {
+  switch (intent.kind) {
+    case "none":
+      return { kind: "none", reason: intent.reason };
+
+    case "paths":
+      return { kind: "paths", paths: intent.paths };
+
+    case "built": {
+      const { useDaemon, pushFilter } = intent;
+      if (!useDaemon) {
+        return { kind: "storeScan", pushFilter };
+      }
+
+      const supportsDaemon =
+        cachixVersion !== null && semver.gte(cachixVersion, "1.7.0");
+      if (!supportsDaemon) {
+        core.warning(
+          `Cachix Daemon is not supported by this version of Cachix (${cachixVersion}). Ignoring the 'useDaemon' option.`,
+        );
+        return { kind: "storeScan", pushFilter };
+      }
+
+      if (!(await isTrustedUser())) {
+        core.warning(
+          "This user is not allowed to set the post-build-hook. Ignoring the 'useDaemon' option.",
+        );
+        return { kind: "storeScan", pushFilter };
+      }
+
+      return { kind: "daemon", pushFilter };
+    }
+
+    default:
+      return assertNever(intent);
+  }
+}
+
+async function startPush(
+  plan: PushPlan,
+  cli: CachixCli,
+  config: Config,
+): Promise<PushState> {
+  const tmpdir = process.env["RUNNER_TEMP"] ?? os.tmpdir();
+
+  switch (plan.kind) {
+    case "none":
+      return { kind: "none", reason: plan.reason };
+
+    case "paths":
+      return { kind: "paths", paths: plan.paths };
+
+    case "storeScan": {
+      // Remember the existing store paths.
+      const preBuildPathsFile = path.join(tmpdir, "store-path-pre-build");
+      await exec.exec("sh", [
+        "-c",
+        `${__dirname}/list-nix-store.sh > ${preBuildPathsFile}`,
+      ]);
+      return {
+        kind: "storeScan",
+        preBuildPathsFile,
+        pushFilter: plan.pushFilter,
+      };
+    }
+
+    case "daemon": {
+      const daemonDir = await startDaemon({
+        cli,
+        cacheName: config.cacheName,
+        cachixArgs: config.cachixArgs,
+        tmpdir,
+      });
+      await registerPostBuildHook(cli.bin, daemonDir, plan.pushFilter);
+      return { kind: "daemon", daemonDir };
+    }
+
+    default:
+      return assertNever(plan);
+  }
+}
+
+async function startDaemon(options: {
+  cli: CachixCli;
+  cacheName: string;
+  cachixArgs: string[];
+  tmpdir: string;
+}): Promise<string> {
+  const { cli, cacheName, cachixArgs, tmpdir } = options;
+  const daemonDirPrefix = "cachix";
+  const socketName = "daemon.sock";
+  let daemonDir = await fs.mkdtemp(path.join(tmpdir, daemonDirPrefix));
+  let socketPath = path.join(daemonDir, socketName);
+
+  // Unix socket paths are limited to:
+  //   108 characters on Linux
+  //   104 characters on BSD/macOS
+  // If the path is too long, recreate in os.tmpdir() instead.
+  const maxSocketPathLen = os.platform() === "linux" ? 108 : 104;
+  if (socketPath.length > maxSocketPathLen) {
+    const oldSocketPath = socketPath;
+    await fs.rm(daemonDir, { recursive: true });
+    daemonDir = await fs.mkdtemp(path.join(os.tmpdir(), daemonDirPrefix));
+    socketPath = path.join(daemonDir, socketName);
+    core.warning(
+      `Socket path too long (${oldSocketPath.length} > ${maxSocketPathLen} chars), using shorter path: ${oldSocketPath} -> ${socketPath}`,
+    );
+  }
+
+  const daemonLog = openSync(daemonLogPath(daemonDir), "a");
+
+  const daemon = spawn(
+    cli.bin,
+    serverArgs(cli, [
+      "daemon",
+      "run",
+      "--socket",
+      socketPath,
+      cacheName,
+      ...cachixArgs,
+    ]),
+    {
+      stdio: ["ignore", daemonLog, daemonLog],
+      detached: true,
+    },
+  );
+
+  daemon.on("error", (error) => {
+    core.error(`Cachix Daemon failed: ${error}`);
+  });
+
+  if (daemon.pid === undefined) {
+    throw new Error("Failed to spawn the Cachix Daemon.");
+  }
+
+  core.debug(`Spawned Cachix Daemon with PID: ${daemon.pid}`);
+  await fs.writeFile(pidFilePath(daemonDir), daemon.pid.toString());
+
+  // Detach the daemon process from the current process.
+  daemon.unref();
+
+  return daemonDir;
+}
+
+// Exec a command and return the stdout as a string.
+async function execToVariable(
+  command: string,
+  args?: string[],
+  options?: exec.ExecOptions,
+): Promise<string> {
+  let output = "";
+  const listeners = {
+    stdout: (data: Buffer) => {
+      output += data.toString();
+    },
+  };
+  await exec.exec(command, args, { ...options, listeners });
+  return output;
+}
+
+// Register the post-build-hook.
+//
+// From the nix.conf manual:
+//
+// If NIX_USER_CONF_FILES is set, then each path separated by : will be loaded in reverse order.
+//
+// Otherwise it will look for nix/nix.conf files in XDG_CONFIG_DIRS and XDG_CONFIG_HOME. If
+// unset, XDG_CONFIG_DIRS defaults to /etc/xdg, and XDG_CONFIG_HOME defaults to $HOME/.config
+// as per XDG Base Directory Specification.
+//
+// The system nix.conf ($NIX_CONF_DIR/nix.conf) is always loaded first.
+//
+// If the user has overridden the default nix.conf locations with NIX_USER_CONF_FILES, we reuse it and prepend our own config.
+// If the user has set NIX_CONF, we append our config to it.
+async function registerPostBuildHook(
+  cachixBin: string,
+  daemonDir: string,
+  pushFilter: string | undefined,
+): Promise<void> {
+  const postBuildHookScriptPath = path.join(daemonDir, "post-build-hook.sh");
+  await fs.writeFile(
+    postBuildHookScriptPath,
+    `
+    #!/usr/bin/env bash
+
+    set -eu
+    set -f # disable globbing
+
+    PUSH_FILTER="${pushFilter ?? ""}"
+
+    filterPaths() {
+      local regex=$1
+      local paths=$2
+
+      for path in $paths; do
+        echo $path | grep -vEe $regex
+      done | xargs
+    }
+
+    if [ -n "$PUSH_FILTER" ]; then
+      OUT_PATHS=$(filterPaths $PUSH_FILTER "$OUT_PATHS")
+    fi
+
+    ${cachixBin} daemon push \
+      --socket ${daemonDir}/daemon.sock \
+      $OUT_PATHS || echo "cachix: daemon push failed with exit $?; continuing." >&2
+    exit 0
+    `,
+    // Make the post-build-hook executable.
+    { mode: 0o755 },
+  );
+  core.debug(`Wrote post-build-hook script to ${postBuildHookScriptPath}`);
+
+  const postBuildHookConfigPath = path.join(daemonDir, "nix.conf");
+  await fs.writeFile(
+    postBuildHookConfigPath,
+    `post-build-hook = ${postBuildHookScriptPath}`,
+  );
+  core.debug(`Wrote post-build-hook nix config to ${postBuildHookConfigPath}`);
+
+  const existingNixConf = process.env["NIX_CONF"];
+  if (existingNixConf) {
+    core.exportVariable(
+      "NIX_CONF",
+      `${existingNixConf}\npost-build-hook = ${postBuildHookScriptPath}`,
+    );
+    core.debug("Registered post-build-hook in NIX_CONF");
+    return;
+  }
+
+  const existingUserConfFiles = process.env["NIX_USER_CONF_FILES"] ?? "";
+  const userConfFiles = existingUserConfFiles
+    ? [postBuildHookConfigPath, existingUserConfFiles]
+    : [postBuildHookConfigPath, ...getUserConfigFiles()];
+
+  core.exportVariable(
+    "NIX_USER_CONF_FILES",
+    userConfFiles.filter((file) => file !== "").join(":"),
+  );
+  core.debug(
+    `Registered post-build-hook in NIX_USER_CONF_FILES=${process.env["NIX_USER_CONF_FILES"]}`,
+  );
+}
+
+function getUserConfigFiles(): string[] {
+  return getUserConfigDirs().map((dir) => path.join(dir, "nix", "nix.conf"));
+}
+
+function getUserConfigDirs(): string[] {
+  const xdgConfigHome =
+    process.env["XDG_CONFIG_HOME"] ?? path.join(os.homedir(), ".config");
+  const xdgConfigDirs = (process.env["XDG_CONFIG_DIRS"] ?? "/etc/xdg").split(
+    ":",
+  );
+  return [xdgConfigHome, ...xdgConfigDirs];
+}
+
+async function isTrustedUser(): Promise<boolean> {
+  try {
+    const user = os.userInfo().username;
+    core.debug(`Checking if user ${user} is trusted`);
+
+    const userGroups = await execToVariable("id", ["-Gn", user], {
+      silent: true,
+    }).then((str) => str.trim().split(" "));
+    core.debug(`User ${user} is in groups ${userGroups}`);
+
+    const [trustedUsers, trustedGroups] = await fetchTrustedUsers().then(
+      partitionUsersAndGroups,
+    );
+    core.debug(`Trusted users: ${trustedUsers}`);
+    core.debug(`Trusted groups: ${trustedGroups}`);
+
+    // Check if Nix is installed in single-user mode.
+    const isStoreWritable = await isWritable("/nix/store");
+    core.debug(`Is store writable: ${isStoreWritable}`);
+
+    const isTrusted =
+      isStoreWritable ||
+      trustedUsers.includes(user) ||
+      trustedGroups.some((group) => userGroups.includes(group));
+
+    core.debug(`User ${user} is trusted: ${isTrusted}`);
+
+    return isTrusted;
+  } catch (error) {
+    core.warning(
+      "Failed to determine if the user is trusted. Assuming untrusted user.",
+    );
+    core.debug(`error: ${error}`);
+    return false;
+  }
+}
+
+async function isWritable(path: string): Promise<boolean> {
+  try {
+    await fs.access(path, fs.constants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function fetchTrustedUsers(): Promise<string[]> {
+  try {
+    const conf = await execToVariable("nix", ["show-config"], {
+      silent: true,
+    });
+    const match = conf.match(/trusted-users = (.+)/m);
+    return match?.length === 2 ? match[1].split(" ") : [];
+  } catch {
+    core.warning("Failed to read the Nix configuration");
+    return [];
+  }
+}
+
+function partitionUsersAndGroups(mixedUsers: string[]): [string[], string[]] {
+  const users: string[] = [];
+  const groups: string[] = [];
+
+  for (const item of mixedUsers) {
+    if (item.startsWith("@")) {
+      groups.push(item.slice(1));
+    } else {
+      users.push(item);
+    }
+  }
+
+  return [users, groups];
+}
+
+async function run(): Promise<void> {
+  const config = parseConfig();
+  const postState = await setup(config);
+  core.saveState(POST_STATE_KEY, JSON.stringify(postState));
+  core.debug("Setup done");
+}
+
+run().catch((error) => {
+  core.setFailed(`Action failed with error: ${error}`);
+});
