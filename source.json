@@ -2,10 +2,15 @@
   "owner": "cachix",
   "repo": "cachix-action",
   "version": "v17",
-  "commit_sha": "5f2d7c5294214f71b873db4b969586b980625e71",
+  "commit_sha": "38b082610b782e7e93e209c35fd730d399dee866",
   "url": "https://github.com/cachix/cachix-action",
-  "policy_sha": "d636be7e43ef829af6e853da6b3c7566db9f72fe",
+  "policy_sha": "374911c4be584df24e6da57af2d990570ef0f859",
   "test_policy_sha": "843adf9e4b8f85d0c08b27b9d0b09dd094b54702",
   "test_agent_version": "2",
-  "harden_agent_version": "2"
+  "harden_agent_version": "2",
+  "dist_artifact": {
+    "gcs_uri": "gs://patch-actions-node-artifacts/dist-artifacts/cachix/cachix-action/v17/sha256-7ee0e0a17abae939d3e6992b48008b36a441b54640ba46c2c159404b27d30a7d.tar.gz",
+    "sha256": "7ee0e0a17abae939d3e6992b48008b36a441b54640ba46c2c159404b27d30a7d",
+    "size_bytes": 581060
+  }
 }
